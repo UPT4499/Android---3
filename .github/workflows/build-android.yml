@@ -1,0 +1,69 @@
+name: Build Android APK
+
+on:
+  push:
+    branches: [ "main" ]
+  workflow_dispatch:
+
+jobs:
+  build-android:
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+
+    steps:
+      - name: Free Disk Space on Runner
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost /usr/share/swift /usr/local/lib/android
+          sudo docker system prune -af || true
+          df -h
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Cache Buildozer SDK, NDK, and Compiled Recipes
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.buildozer
+            .buildozer
+          key: ${{ runner.os }}-buildozer-v5-${{ hashFiles('buildozer.spec') }}
+          restore-keys: |
+            ${{ runner.os }}-buildozer-v5-
+
+      - name: Install Buildozer and Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y git zip unzip openjdk-17-jdk python3-pip autoconf automake libtool libltdl-dev pkg-config zlib1g-dev libncurses5-dev libncursesw5-dev libtinfo6 cmake libffi-dev libssl-dev
+          sudo update-java-alternatives -s java-1.17.0-openjdk-amd64 || true
+          pip install --upgrade pip
+          pip install buildozer cython==0.29.36 virtualenv numpy==1.26.4
+
+      - name: Build Android APK
+        env:
+          JAVA_HOME: /usr/lib/jvm/java-17-openjdk-amd64
+        run: |
+          export PATH="$JAVA_HOME/bin:$PATH"
+          java -version
+          if [ ! -d "$HOME/.buildozer/android/platform/android-sdk/build-tools/34.0.0" ]; then
+            yes | buildozer -v android debug || true
+            yes | ~/.buildozer/android/platform/android-sdk/tools/bin/sdkmanager --sdk_root=$HOME/.buildozer/android/platform/android-sdk "build-tools;34.0.0"
+          fi
+          NUMPY_INC=$(python -c "import numpy; print(numpy.get_include())")
+          sudo mkdir -p /usr/local/include/numpy
+          sudo cp -r "$NUMPY_INC/numpy/"* /usr/local/include/numpy/
+          export CPLUS_INCLUDE_PATH="$NUMPY_INC:${CPLUS_INCLUDE_PATH}"
+          export C_INCLUDE_PATH="$NUMPY_INC:${C_INCLUDE_PATH}"
+          buildozer -v android debug
+
+      - name: Upload APK to GitHub Releases
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v6.0-build-${{ github.run_number }}
+          name: Build #${{ github.run_number }} APK
+          files: bin/*.apk
