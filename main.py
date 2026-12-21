@@ -1,6 +1,6 @@
 import os
 
-BUILD_NO = 91   # bump by 1 with every build; shown at the bottom of App settings
+BUILD_NO = 92   # bump by 1 with every build; shown at the bottom of App settings
 import re
 import json
 import time
@@ -2404,11 +2404,11 @@ class OnvifPTZController:
                     return True, r_pth, str(port)
             except Exception:
                 pass
-            return False, "/stream1", str(port)
+            return False, "", str(port)
         for cand in COMMON_RTSP_PATHS:
             if self._probe_rtsp_describe(host, rtsp_port, user, pwd, cand):
                 return True, cand, ""
-        return False, "/stream1", ""
+        return False, "", ""
 
     def connect(self, rtsp_url, custom_port=None):
         _, host, _, _, self.user, self.pwd = parse_rtsp_safe(rtsp_url)
@@ -3238,17 +3238,6 @@ class SetupScreen(Screen):
         port_box.add_widget(self.port_in)
         port_box.add_widget(self.pfind_btn)
         row("RTSP Port:", port_box)
-        self.brand_spin = PillSpinner(text="Select Brand Preset...", values=list(BRAND_PRESETS.keys()), font_size="12sp")
-        self.brand_spin.bind(text=self._on_brand_pick)
-        row("Brand (optional):", self.brand_spin)
-        path_box = BoxLayout(spacing=dp(4))
-        self.path_in = PillInput(hint_text="e.g. /stream1", multiline=False, font_size="14sp", padding=[dp(8), dp(9)])
-        self.find_btn = Button(text="Find", size_hint=(None, 1), width=dp(58), font_size="12sp", bold=True, background_color=(0.14, 0.52, 0.34, 1))
-        self.find_btn.bind(on_release=self._auto_find_stream)
-        path_box.add_widget(self.path_in)
-        path_box.add_widget(self.find_btn)
-        row("Stream Path:", path_box)
-
         self.user_in = PillInput(hint_text="Camera Username", multiline=False, font_size="14sp", padding=[dp(8), dp(9)])
         row("Username:", self.user_in)
 
@@ -3260,8 +3249,25 @@ class SetupScreen(Screen):
         pass_box.add_widget(self.eye_btn)
         row("Password:", pass_box)
 
-        self.ptz_port_in = PillInput(hint_text="Tapo: 2020 | CP: 8000", multiline=False, font_size="13sp", padding=[dp(8), dp(9)])
+        # one clear step after IP / port / user / password: let the app work out the rest
+        self.find_btn = Button(text="Find stream path & PTZ port", size_hint_y=None, height=dp(46), font_size="13sp",
+                               bold=True, background_color=(0.14, 0.52, 0.34, 1))
+        self.find_btn.bind(on_release=self._auto_find_stream)
+        form.add_widget(self.find_btn)
+        self.find_note = Label(text="Fill IP, port, user name and password above, then tap the green button. "
+                                    "The fields below are filled in for you.", font_size="11sp", size_hint_y=None,
+                               halign="left", color=(0.7, 0.74, 0.8, 1))
+        self.find_note.bind(width=lambda i, w: setattr(i, "text_size", (w, None)))
+        self.find_note.bind(texture_size=lambda i, ts: setattr(i, "height", ts[1] + dp(6)))
+        form.add_widget(self.find_note)
+
+        self.path_in = PillInput(hint_text="filled in automatically", multiline=False, font_size="14sp", padding=[dp(8), dp(9)])
+        row("Stream Path:", self.path_in)
+        self.ptz_port_in = PillInput(hint_text="filled in automatically (Tapo: 2020 | CP: 8000)", multiline=False, font_size="12sp", padding=[dp(8), dp(9)])
         row("PTZ Port:", self.ptz_port_in)
+        self.brand_spin = PillSpinner(text="Select Brand Preset...", values=list(BRAND_PRESETS.keys()), font_size="12sp")
+        self.brand_spin.bind(text=self._on_brand_pick)
+        row("Brand (optional):", self.brand_spin)
         self.raw_in = PillInput(hint_text="Or paste full rtsp://... link", multiline=False, font_size="12sp", padding=[dp(8), dp(9)])
         row("Direct URL:", self.raw_in)
 
@@ -3297,6 +3303,8 @@ class SetupScreen(Screen):
         self.name_in.text = tile.cam_name
         self.ip_in.text = prefill_ip if prefill_ip is not None else tile.cam_ip
         self.port_in.text = str(prefill_port or tile.cam_port or "554")
+        self.find_note.text = ("Fill IP, port, user name and password above, then tap the green button. "
+                               "The fields below are filled in for you.")
         self.brand_spin.text = tile.brand_label
         self.path_in.text = tile.cam_path
         self.user_in.text = tile.cam_user
@@ -3364,22 +3372,47 @@ class SetupScreen(Screen):
         self.pass_in.text = ""
         self.ptz_port_in.text = ""
         self.raw_in.text = ""
-    def _auto_find_stream(self, *args):
+    def _auto_find_stream(self, *args, then=None):
+        """Ask the camera for its stream path / PTZ port using IP + port + user + password."""
         ip = self.ip_in.text.strip()
-        if not ip:
-            self.path_in.hint_text = "Enter IP first!"
-            return
-        self.find_btn.text = "..."
         u, pw, port = self.user_in.text.strip(), self.pass_in.text, self.port_in.text.strip() or "554"
+        if not ip:
+            return show_info_popup("IP address is empty", "Type the camera's IP address first.\n\n" + IP_HELP,
+                                   [("Scan Wi-Fi", lambda: self.app_ref.open_scan_screen())], dp(340))
+        if not u:
+            return show_info_popup("User name needed",
+                "The camera only tells its stream path to a logged-in user. Type the camera's user name and password "
+                "(the CAMERA account, not your app login), then tap this button again.", [], dp(300))
+        self.find_btn.text = "Finding..."
+        self.find_btn.disabled = True
+
         def _t():
             ok, path, ptz_p = self.tile.ptz.auto_discover_camera(ip, u, pw, port)
-            def _done(dt):
-                self.find_btn.text = "Find"
+            rp = getattr(self.tile.ptz, "last_rtsp_port", "")
+            Clock.schedule_once(lambda dt: _done(ok, path, ptz_p, rp), 0)
+
+        def _done(ok, path, ptz_p, rp):
+            self.find_btn.text = "Find stream path & PTZ port"
+            self.find_btn.disabled = False
+            if ok and path:
                 self.path_in.text = path
-                if ptz_p: self.ptz_port_in.text = ptz_p
-                rp = getattr(self.tile.ptz, "last_rtsp_port", "")
-                if rp: self.port_in.text = rp
-            Clock.schedule_once(_done, 0)
+                if ptz_p:
+                    self.ptz_port_in.text = ptz_p
+                if rp:
+                    self.port_in.text = rp
+                self.find_note.text = "Found: path %s%s%s" % (path, ("  |  PTZ port " + ptz_p) if ptz_p else "",
+                                                               ("  |  video port " + rp) if rp else "")
+                if then:
+                    then()
+                return
+            self.find_note.text = "Could not find the stream path automatically."
+            show_info_popup("Stream path not found",
+                "The camera did not tell me its stream path. Please check:\n"
+                "- user name and password are the CAMERA account (wrong ones are the most common reason)\n"
+                "- RTSP / ONVIF is switched on in the camera's own app\n"
+                "- IP and RTSP port are right\n\n"
+                "You can also type the path yourself, or paste the full link in Direct URL.",
+                [("Save anyway", then)] if then else [], dp(420))
         threading.Thread(target=_t, daemon=True).start()
 
     def _validate(self, proceed):
@@ -3440,18 +3473,27 @@ class SetupScreen(Screen):
         self.tile.set_status("Auto-detecting...")
         def _t():
             ok, path, ptz_p = self.tile.ptz.auto_discover_camera(ip, u, pw, port)
-            self.tile.cam_path = path
+            if ok and path:
+                self.tile.cam_path = path
             if ptz_p: self.tile.ptz_port = ptz_p
             rp = getattr(self.tile.ptz, "last_rtsp_port", "")
             if rp: self.tile.cam_port = rp
             def _go(dt):
                 self.app_ref.save_profiles()
-                self.tile.restart_stream()
+                if ok and path:
+                    self.tile.restart_stream()
+                else:
+                    self.tile.set_status("Auto-detect failed - check IP, port, user name and password in Setup")
             Clock.schedule_once(_go, 0)
         threading.Thread(target=_t, daemon=True).start()
 
     def _apply(self, *args):
-        self._validate(self._apply_now)
+        def _go():
+            if self.raw_in.text.strip() or self.path_in.text.strip() or not self.ip_in.text.strip():
+                self._apply_now()
+            else:
+                self._auto_find_stream(then=self._apply_now)     # no path yet: find it first, so the first Play works
+        self._validate(_go)
 
     def _apply_now(self, *args):
         self.tile.cam_name = self.name_in.text.strip() or f"Camera {self.tile.cam_number}"
