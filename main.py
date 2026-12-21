@@ -1,6 +1,6 @@
 import os
 
-BUILD_NO = 90   # bump by 1 with every build; shown at the bottom of App settings
+BUILD_NO = 91   # bump by 1 with every build; shown at the bottom of App settings
 import re
 import json
 import time
@@ -1218,6 +1218,46 @@ def tcp_reachable(host, port, timeout=1.6):
         return False
 
 
+COMMON_RTSP_PORTS = [554, 5543, 8554, 8555, 10554, 7447, 555, 1554, 5544, 88, 8888, 9554, 8557]
+
+
+def rtsp_alive(host, port, timeout=0.9):
+    """True only if something at host:port really answers like an RTSP server (not just 'port open')."""
+    try:
+        with socket.create_connection((host, int(port)), timeout=timeout) as sk:
+            sk.settimeout(timeout)
+            sk.sendall(("OPTIONS rtsp://%s:%s/ RTSP/1.0\r\nCSeq: 1\r\n\r\n" % (host, port)).encode())
+            return sk.recv(64).startswith(b"RTSP/")
+    except Exception:
+        return False
+
+
+def find_rtsp_ports(host, deep=False, progress=None):
+    """Quick: try the usual RTSP ports.  Deep: try EVERY port 1-65535 of this one camera (about a minute)."""
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=13) as ex:
+        res = list(ex.map(lambda p: (p, rtsp_alive(host, p)), COMMON_RTSP_PORTS))
+    found = [p for p, ok in res if ok]
+    if found or not deep:
+        return found
+    done = [0]
+    todo = [p for p in range(1, 65536) if p not in COMMON_RTSP_PORTS]
+
+    def one(p):
+        try:
+            with socket.create_connection((host, p), timeout=0.35):
+                pass
+            ok = rtsp_alive(host, p)
+        except Exception:
+            ok = False
+        done[0] += 1
+        if progress and done[0] % 2000 == 0:
+            progress(int(done[0] * 100 / len(todo)))
+        return p if ok else None
+    with ThreadPoolExecutor(max_workers=200) as ex:
+        return [p for p in ex.map(one, todo) if p]
+
+
 def show_info_popup(title, text, actions=None, height=dp(380)):
     """Small modal popup: message + buttons [(label, callback)] + Close."""
     from kivy.uix.popup import Popup
@@ -2339,6 +2379,7 @@ class OnvifPTZController:
 
     def auto_discover_camera(self, host, user, pwd, rtsp_port="554"):
         self.user, self.pwd = user, pwd
+        self.last_rtsp_port = ""
         for port in self.DEFAULT_PORTS:
             if not self._open_port(host, port):
                 continue
@@ -2357,7 +2398,9 @@ class OnvifPTZController:
                 u_xml = self._soap_post(self.media_url, uri_body)
                 um = re.search(r'<[^>]*Uri[^>]*>([^<]+)</[^>]*Uri>', u_xml)
                 if um:
-                    _, _, _, r_pth, _, _ = parse_rtsp_safe(um.group(1).strip().replace("&amp;", "&"))
+                    _, _, r_prt, r_pth, _, _ = parse_rtsp_safe(um.group(1).strip().replace("&amp;", "&"))
+                    if rtsp_alive(host, r_prt):
+                        self.last_rtsp_port = str(r_prt)      # the camera told us its real video port
                     return True, r_pth, str(port)
             except Exception:
                 pass
@@ -3188,11 +3231,16 @@ class SetupScreen(Screen):
         row("Camera Name:", self.name_in)
         self.ip_in = PillInput(hint_text="e.g. 192.168.1.55", multiline=False, font_size="14sp", padding=[dp(8), dp(9)])
         row("IP Address:", self.ip_in)
+        port_box = BoxLayout(spacing=dp(4))
         self.port_in = PillInput(text="554", hint_text="554", multiline=False, font_size="14sp", padding=[dp(8), dp(9)])
-        row("RTSP Port:", self.port_in)
+        self.pfind_btn = Button(text="Find", size_hint=(None, 1), width=dp(58), font_size="12sp", bold=True, background_color=(0.14, 0.52, 0.34, 1))
+        self.pfind_btn.bind(on_release=lambda x: self._find_port(False))
+        port_box.add_widget(self.port_in)
+        port_box.add_widget(self.pfind_btn)
+        row("RTSP Port:", port_box)
         self.brand_spin = PillSpinner(text="Select Brand Preset...", values=list(BRAND_PRESETS.keys()), font_size="12sp")
         self.brand_spin.bind(text=self._on_brand_pick)
-        row("Brand Preset:", self.brand_spin)
+        row("Brand (optional):", self.brand_spin)
         path_box = BoxLayout(spacing=dp(4))
         self.path_in = PillInput(hint_text="e.g. /stream1", multiline=False, font_size="14sp", padding=[dp(8), dp(9)])
         self.find_btn = Button(text="Find", size_hint=(None, 1), width=dp(58), font_size="12sp", bold=True, background_color=(0.14, 0.52, 0.34, 1))
@@ -3217,6 +3265,14 @@ class SetupScreen(Screen):
         self.raw_in = PillInput(hint_text="Or paste full rtsp://... link", multiline=False, font_size="12sp", padding=[dp(8), dp(9)])
         row("Direct URL:", self.raw_in)
 
+        rem_b = Button(text="Remove this camera (leave the slot empty)", size_hint_y=None, height=dp(44), font_size="12sp",
+                       background_color=(0.65, 0.22, 0.22, 1))
+        rem_b.bind(on_release=lambda x: show_info_popup(
+            "Remove this camera?",
+            "This clears the camera's saved details (IP, user name, password, ports) and stops it. The slot becomes empty "
+            "and the next 'Scan Wi-Fi' / '+ Cam' will fill the first empty slot. Saved recordings are not deleted.",
+            [("Yes, remove it", self._remove_camera)], dp(330)))
+        form.add_widget(rem_b)
         scroll.add_widget(form)
         root.add_widget(scroll)
 
@@ -3235,18 +3291,59 @@ class SetupScreen(Screen):
         btns.add_widget(save_b)
         root.add_widget(btns)
         self.add_widget(root)
-    def load_tile(self, tile, prefill_ip=None):
+    def load_tile(self, tile, prefill_ip=None, prefill_port=None):
         self.tile = tile
         self.hdr_lbl.text = f"[b]Configure {tile.cam_name}[/b]"
         self.name_in.text = tile.cam_name
         self.ip_in.text = prefill_ip if prefill_ip is not None else tile.cam_ip
-        self.port_in.text = str(tile.cam_port or "554")
+        self.port_in.text = str(prefill_port or tile.cam_port or "554")
         self.brand_spin.text = tile.brand_label
         self.path_in.text = tile.cam_path
         self.user_in.text = tile.cam_user
         self.pass_in.text = tile.cam_pass
         self.ptz_port_in.text = str(tile.ptz_port or "")
         self.raw_in.text = tile.custom_url
+
+    def _remove_camera(self):
+        t = self.tile
+        t.stop_stream()
+        t.cam_name, t.cam_ip, t.cam_port = f"Camera {t.cam_number}", "", "554"
+        t.brand_label, t.cam_path, t.cam_user, t.cam_pass = "Select Brand Preset...", "", "", ""
+        t.ptz_port, t.custom_url = "", ""
+        t.ptz.connected = False
+        t.refresh_header()
+        self.app_ref.save_profiles()
+        self.app_ref.go_home()
+
+    def _find_port(self, deep):
+        ip = self.ip_in.text.strip()
+        if not ip:
+            return show_info_popup("IP address is empty", "Type the camera's IP address first, then tap Find.\n\n" + IP_HELP, [], dp(340))
+        self.pfind_btn.text = "..."
+
+        def prog(pct):
+            Clock.schedule_once(lambda dt: setattr(self.pfind_btn, "text", "%d%%" % pct), 0)
+
+        def _t():
+            ports = find_rtsp_ports(ip, deep=deep, progress=prog)
+            Clock.schedule_once(lambda dt: self._port_found(ports, deep), 0)
+        threading.Thread(target=_t, daemon=True).start()
+
+    def _port_found(self, ports, deep):
+        self.pfind_btn.text = "Find"
+        if ports:
+            self.port_in.text = str(ports[0])
+            extra = ("\n\nOther video ports also answered: " + ", ".join(str(p) for p in ports[1:])) if len(ports) > 1 else ""
+            return show_info_popup("Video (RTSP) port found",
+                                   f"The camera answers on port {ports[0]}. It has been filled in for you.{extra}", [], dp(280))
+        if deep:
+            return show_info_popup("No video port found",
+                "Even the full scan found no RTSP video port on this address. Check that the IP is right, that the camera is on "
+                "and on the same Wi-Fi, and that RTSP / 'Camera Account' is switched on in the camera's own app.", [], dp(340))
+        show_info_popup("Not on the usual ports",
+            "None of the usual video ports answered. The installer may have set a custom port.\n\n"
+            "I can test every port of this ONE camera (1-65535). It takes about a minute and only talks to this camera.",
+            [("Deep scan", lambda: self._find_port(True))], dp(380))
 
     def _toggle_pass(self, *args):
         self.pass_in.password = not self.pass_in.password
@@ -3280,6 +3377,8 @@ class SetupScreen(Screen):
                 self.find_btn.text = "Find"
                 self.path_in.text = path
                 if ptz_p: self.ptz_port_in.text = ptz_p
+                rp = getattr(self.tile.ptz, "last_rtsp_port", "")
+                if rp: self.port_in.text = rp
             Clock.schedule_once(_done, 0)
         threading.Thread(target=_t, daemon=True).start()
 
@@ -3343,6 +3442,8 @@ class SetupScreen(Screen):
             ok, path, ptz_p = self.tile.ptz.auto_discover_camera(ip, u, pw, port)
             self.tile.cam_path = path
             if ptz_p: self.tile.ptz_port = ptz_p
+            rp = getattr(self.tile.ptz, "last_rtsp_port", "")
+            if rp: self.tile.cam_port = rp
             def _go(dt):
                 self.app_ref.save_profiles()
                 self.tile.restart_stream()
@@ -3405,7 +3506,7 @@ class ScanScreen(Screen):
         threading.Thread(target=self._scan, daemon=True).start()
 
     @mainthread
-    def _add_row(self, ip, tag):
+    def _add_row(self, ip, tag, rtsp_port=None):
         if ip in self.found_ips:
             return
         self.found_ips.add(ip)
@@ -3417,24 +3518,33 @@ class ScanScreen(Screen):
             font_size="14sp",
             bold=True,
         )
-        btn.bind(on_release=lambda x, chosen_ip=ip: self.app_ref.open_setup_for_ip(chosen_ip))
+        btn.bind(on_release=lambda x, chosen_ip=ip, rp=rtsp_port: self.app_ref.open_setup_for_ip(chosen_ip, rp))
         self.list_box.add_widget(btn)
 
     def _scan(self):
         from concurrent.futures import ThreadPoolExecutor
         net = ipaddress.ip_network(f"{get_local_subnet()}/24", strict=False)
-        probe_ports = [(554, "RTSP"), (5543, "RTSP-5543"), (2020, "Tapo"), (8000, "CP/Dahua"), (8899, "V380/ONVIF"), (8554, "RTSP-Alt")]
+        onvif_ports = [(2020, "ONVIF 2020"), (8000, "ONVIF 8000"), (8899, "ONVIF 8899")]
+        first = list(COMMON_RTSP_PORTS) + [p for p, _ in onvif_ports]
 
         def probe(ip_s):
-            for port, tag in probe_ports:
+            hit = False
+            for port in first:                       # phase 1: is anything listening on a camera-like port?
                 try:
                     with socket.create_connection((ip_s, port), timeout=0.4):
-                        self._add_row(ip_s, tag)
-                        return
+                        hit = True
+                        break
                 except Exception:
                     pass
+            if not hit:
+                return
+            rtsp = find_rtsp_ports(ip_s)             # phase 2: which of them really speaks RTSP?
+            if rtsp:
+                self._add_row(ip_s, "video port %d" % rtsp[0], rtsp[0])
+            else:
+                self._add_row(ip_s, "video port unknown", None)
 
-        with ThreadPoolExecutor(max_workers=64) as ex:
+        with ThreadPoolExecutor(max_workers=96) as ex:
             list(ex.map(probe, [str(h) for h in net.hosts()]))
         Clock.schedule_once(lambda dt: setattr(self.status_lbl, "text", "Scan complete - tap a camera IP above"), 0)
 class HelpScreen(Screen):
@@ -3507,7 +3617,8 @@ class HelpScreen(Screen):
                 "1. Close the camera's official app (Tapo, EzyKam+, Yoosee and V380 allow only 1-2 viewers).\n"
                 "2. Enable the Camera Account in the camera app (Settings > Advanced > Camera Account / RTSP).\n"
                 "3. Phone and camera on the SAME Wi-Fi.\n"
-                "4. For PTZ pick the brand's port below and tap Save PTZ & Retry.\n\n"
+                "4. For PTZ pick the brand's port below and tap Save PTZ & Retry. (These ports control the camera - "
+                "they are NOT the video port. For the video port tap Find next to 'RTSP Port' in Setup.)\n\n"
                 "[b]All messages explained[/b]\n")
         for _k, title, what, fix in ERROR_HELP:
             txt += f"\n[b]{esc(title)}[/b]\n{esc(what)}\n[i]Fix:[/i] {esc(fix)}\n"
@@ -4490,17 +4601,17 @@ class MultiCamAndroidApp(App):
         if self.settings.get("theme") == "light":
             Clock.schedule_once(lambda dt: self.apply_theme(), 0.05)
 
-    def open_setup_for_tile(self, tile, prefill_ip=None):
-        self.setup_screen.load_tile(tile, prefill_ip=prefill_ip)
+    def open_setup_for_tile(self, tile, prefill_ip=None, prefill_port=None):
+        self.setup_screen.load_tile(tile, prefill_ip=prefill_ip, prefill_port=prefill_port)
         self.sm.current = "setup"
 
     def open_next_setup(self, *args):
         target = next((c for c in self.cards if not c.get_rtsp_url()), self.cards[0])
         self.open_setup_for_tile(target)
 
-    def open_setup_for_ip(self, ip):
+    def open_setup_for_ip(self, ip, port=None):
         target = next((c for c in self.cards if not c.get_rtsp_url()), self.cards[0])
-        self.open_setup_for_tile(target, prefill_ip=ip)
+        self.open_setup_for_tile(target, prefill_ip=ip, prefill_port=port)
 
     def open_scan_screen(self):
         self.sm.current = "scan"
